@@ -43,6 +43,7 @@ Local Coding Agent (Claude Code / Codex / Cursor / Antigravity)
 |---|---|---|---|---|
 | **`grokbot`** | Enqueues on Tailscale relay + rings official HTTPS Webhook -> runs `ensure-tailscale.sh` -> claims & uploads over Tailscale | **Arbitrary free-form instructions**, input file attachments (`--attach`), multi-step browser research, synced login sessions, optional direct write to connected Macs | ~40–120s | Respects Grok Bot safety boundaries; wakes hibernated `tailscaled` in ~50ms |
 | **`muse`** | Native 30s Hook (`silent` exit uses **zero** LLM quota when idle) via port `3130` `HTTP CONNECT` tunnel | **3 read-only parameterized templates** (`fetch_urls`, `web_search`, `page_monitor`) | ~40–90s | Strips free-form `instruction` strings to work harmoniously with Muse's Prompt-Injection Sentinel |
+| **`dots`** *(ChatGPT Dot)* | Built-in `Scheduled` cloud runs -> executes `client.py` (`target="dots"`) on an always-on connected Mac (`exec-server`) | **Scheduled batch queues** requiring Dot's persistent logged-in cloud browser *(for on-demand stateless cloud Playwright, call bundled `codex exec --cloud --json` directly)* | Per schedule | No HTTP Webhook; Slack OAuth `chat.postMessage` carries `bot_id` and is filtered at ingress (see [`bots/dots/INSTALL.md`](./bots/dots/INSTALL.md)) |
 
 ## Features
 
