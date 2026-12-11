@@ -1,0 +1,26 @@
+# Secrets & local runtime configs (never commit!)
+.env
+.env.*
+!.env.example
+*token*
+*secret*
+*webhook_key*
+*webhook_url*
+config.json
+
+# Databases & runtime artifacts
+*.db
+*.db-shm
+*.db-wal
+data/
+logs/
+out/
+inbox/
+outbox/
+processing/
+
+# Python & OS
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
