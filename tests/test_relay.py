@@ -555,6 +555,118 @@ class CloudAgentRelayTests(unittest.TestCase):
         self.assertIsNotNone(checked)
         self.assertEqual(checked["status"], "timed_out")
 
+    def test_dots_connected_mac_and_opencli_background_doorbell(self) -> None:
+        cli_cfg_dir = self.tmp_path / "cli_cfg_dots"
+        cli_cfg_dir.mkdir()
+        (cli_cfg_dir / "token").write_text(self.token, encoding="utf-8")
+        log_file = self.tmp_path / "mock_opencli.log"
+        stub_bin = self.tmp_path / "mock_opencli.py"
+        stub_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"log = pathlib.Path({str(log_file)!r})\n"
+            "with log.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "cmd = sys.argv[3] if len(sys.argv) > 3 else ''\n"
+            "if cmd == 'eval':\n"
+            "    print('true')\n"
+            "elif cmd == 'tab' and len(sys.argv) > 4 and sys.argv[4] == 'list':\n"
+            "    print(json.dumps([{'index': 0, 'page': 'MOCK_TAB_01'}]))\n"
+            "else:\n"
+            "    print(json.dumps({'ok': True}))\n",
+            encoding="utf-8",
+        )
+        stub_bin.chmod(0o755)
+
+        (cli_cfg_dir / "dots_slack_dm_url").write_text(
+            "https://app.slack.com/client/T00000000/D00000000", encoding="utf-8"
+        )
+        (cli_cfg_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "broker_url": self.broker_url,
+                    "opencli_slack": {"dots": {"opencli_bin": str(stub_bin)}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        dots_base_dir = self.tmp_path / "dots_work"
+
+        p_sub = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO_ROOT / "cli/cloud_dispatch.py"),
+                "--config-dir",
+                str(cli_cfg_dir),
+                "--json",
+                "submit",
+                "--to",
+                "dots",
+                "--format",
+                "json",
+                "Collect top stories and upload artifacts",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_sub.returncode, 0, p_sub.stderr)
+        sub_obj = json.loads(p_sub.stdout)
+        task_id = sub_obj["task_id"]
+        self.assertTrue(sub_obj["opencli_doorbell"]["ok"])
+
+        calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(["browser", "dots-doorbell", "tab", "close", "MOCK_TAB_01"], calls)
+
+        p_claim = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO_ROOT / "bots/dots/client.py"),
+                "--config-dir",
+                str(cli_cfg_dir),
+                "--base-dir",
+                str(dots_base_dir),
+                "claim",
+                "--task-id",
+                task_id,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_claim.returncode, 0, p_claim.stderr)
+        claim_info = json.loads(p_claim.stdout)
+        outbox = Path(claim_info["outbox_dir"])
+        (outbox / "summary.md").write_text("Dot collection complete.", encoding="utf-8")
+
+        p_comp = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO_ROOT / "bots/dots/client.py"),
+                "--config-dir",
+                str(cli_cfg_dir),
+                "--base-dir",
+                str(dots_base_dir),
+                "complete",
+                "--task-id",
+                task_id,
+                "--status",
+                "completed",
+                "--outbox",
+                str(outbox),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_comp.returncode, 0, p_comp.stderr)
+        done = self.store.get_task(task_id)
+        self.assertIsNotNone(done)
+        self.assertEqual(done["status"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

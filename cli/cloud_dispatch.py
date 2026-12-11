@@ -16,6 +16,8 @@ import base64
 import json
 import logging
 import os
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -96,6 +98,139 @@ def resolve_webhook_config(
     if url and key:
         return url, key
     return None
+
+
+def resolve_opencli_slack_config(
+    config_dir: Path, cfg_obj: Dict[str, Any], target: str
+) -> Optional[Tuple[str, str, str]]:
+    """Resolve optional OpenCLI background Slack Web doorbell config (dm_url, opencli_bin, client_script)."""
+    oc_cfg = (
+        cfg_obj.get("opencli_slack")
+        if isinstance(cfg_obj.get("opencli_slack"), dict)
+        else {}
+    )
+    entry = oc_cfg.get(target) if isinstance(oc_cfg.get(target), dict) else {}
+
+    url_file = Path(
+        str(entry.get("dm_url_file") or (config_dir / f"{target}_slack_dm_url"))
+    ).expanduser()
+    dm_url = str(entry.get("dm_url", "") or "").strip()
+    if not dm_url and url_file.is_file():
+        dm_url = url_file.read_text(encoding="utf-8").strip()
+
+    if not dm_url:
+        return None
+    opencli_bin = str(entry.get("opencli_bin") or shutil.which("opencli") or "opencli")
+    client_script = str(
+        entry.get("client_script") or "~/agent-data/cloud-agent-relay/dots_client.py"
+    )
+    return dm_url, opencli_bin, client_script
+
+
+def build_opencli_doorbell_text(
+    task_id: str,
+    instruction: str,
+    has_attachments: bool,
+    output_format: str,
+    client_script: str,
+) -> str:
+    """Build a single-paragraph first-person Slack Web doorbell message (no newlines so Quill will not submit early)."""
+    flat_inst = " ".join(instruction.strip().split())
+    if len(flat_inst) > 1200:
+        flat_inst = flat_inst[:1200] + "... (see full task_file created by claim)"
+    attach_note = " (with input attachments downloaded by claim)" if has_attachments else ""
+    fmt_note = (
+        "summary.md and valid UTF-8 result.json"
+        if output_format == "json"
+        else "summary.md"
+    )
+    return (
+        f"Please execute relay task {task_id}{attach_note}: {flat_inst} . "
+        f"For task claim and artifact upload, run on my connected Mac terminal: "
+        f"Step 1: `python3 {client_script} claim --task-id {task_id}` to fetch outbox_dir and any local_input_files; "
+        f"Step 2: use your cloud browser/tools to complete the request and write deliverables (including {fmt_note}; never fabricate data) into outbox_dir; "
+        f"Step 3: run `python3 {client_script} complete --task-id {task_id} --status completed --outbox <outbox_dir>` on the same Mac to upload back to my private relay, then reply briefly here that it is done."
+    )
+
+
+def trigger_opencli_slack_doorbell(
+    dm_url: str,
+    text: str,
+    opencli_bin: str = "opencli",
+    session_name: str = "dots-doorbell",
+) -> Tuple[bool, str]:
+    """Send a genuine browser-session Slack Web DM via an OpenCLI background Chrome tab (no bot_id tag), then close the tab."""
+
+    def _run(sub_args: List[str], timeout_s: int = 25) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [opencli_bin, "browser", session_name, *sub_args],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+
+    try:
+        r_open = _run(["open", dm_url, "--window", "background"], timeout_s=25)
+        if r_open.returncode != 0:
+            return False, f"open failed: {(r_open.stderr or r_open.stdout).strip()[:200]}"
+
+        r_wait = _run(["wait", "selector", 'div.ql-editor[role="textbox"]'], timeout_s=20)
+        if r_wait.returncode != 0:
+            return False, f"wait textbox failed: {(r_wait.stderr or r_wait.stdout).strip()[:200]}"
+
+        r_fill = _run(["fill", 'div.ql-editor[role="textbox"]', text], timeout_s=15)
+        if r_fill.returncode != 0:
+            return False, f"fill failed: {(r_fill.stderr or r_fill.stdout).strip()[:200]}"
+
+        time.sleep(0.25)
+        r_click = _run(["click", '[data-qa="texty_send_button"]'], timeout_s=15)
+        if r_click.returncode != 0:
+            _run(["keys", "Enter"], timeout_s=10)
+
+        sent_ok = False
+        for _ in range(6):
+            time.sleep(0.4)
+            r_chk = _run(
+                [
+                    "eval",
+                    'Boolean(document.querySelector("div.ql-editor[role=textbox]")?.classList.contains("ql-blank"))',
+                ],
+                timeout_s=10,
+            )
+            if "true" in (r_chk.stdout or "").lower():
+                sent_ok = True
+                break
+
+        if not sent_ok:
+            _run(["keys", "Enter"], timeout_s=10)
+            time.sleep(0.6)
+            r_chk2 = _run(
+                [
+                    "eval",
+                    'Boolean(document.querySelector("div.ql-editor[role=textbox]")?.classList.contains("ql-blank"))',
+                ],
+                timeout_s=10,
+            )
+            sent_ok = "true" in (r_chk2.stdout or "").lower()
+
+        return (True, "sent_via_opencli_background_tab") if sent_ok else (False, "textbox_not_cleared")
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)[:200]
+    finally:
+        try:
+            r_tabs = _run(["tab", "list"], timeout_s=10)
+            raw_out = (r_tabs.stdout or "").strip()
+            lb = raw_out.find("[")
+            rb = raw_out.rfind("]")
+            if lb != -1 and rb > lb:
+                for item in json.loads(raw_out[lb : rb + 1]):
+                    page_id = str(item.get("page", "")).strip() if isinstance(item, dict) else ""
+                    if page_id:
+                        _run(["tab", "close", page_id], timeout_s=10)
+            _run(["close"], timeout_s=10)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def trigger_webhook(url: str, key: str, task_id: str, target: str) -> Tuple[int, str]:
@@ -296,6 +431,7 @@ def cmd_submit(
     task_id = str(task["task_id"])
 
     webhook_result: Optional[Dict[str, Any]] = None
+    opencli_result: Optional[Dict[str, Any]] = None
     if not args.no_webhook:
         wh = resolve_webhook_config(config_dir, cfg_obj, args.to)
         if wh is not None:
@@ -310,11 +446,37 @@ def cmd_submit(
             elif not args.json:
                 print(f"[{task_id}] Triggered {args.to} Webhook wakeup (HTTP {wh_code})", file=sys.stderr)
 
+        oc = resolve_opencli_slack_config(config_dir, cfg_obj, args.to)
+        if oc is not None:
+            dm_url, opencli_bin, client_script = oc
+            doorbell_text = build_opencli_doorbell_text(
+                task_id=task_id,
+                instruction=(instruction or "").strip(),
+                has_attachments=bool(attachments),
+                output_format=args.format,
+                client_script=client_script,
+            )
+            oc_ok, oc_detail = trigger_opencli_slack_doorbell(
+                dm_url=dm_url,
+                text=doorbell_text,
+                opencli_bin=opencli_bin,
+            )
+            opencli_result = {"ok": oc_ok, "detail": oc_detail}
+            if not oc_ok:
+                print(
+                    f"Warning: task {task_id} queued, but {args.to} OpenCLI doorbell failed: {oc_detail}",
+                    file=sys.stderr,
+                )
+            elif not args.json:
+                print(f"[{task_id}] Triggered {args.to} OpenCLI background doorbell ({oc_detail})", file=sys.stderr)
+
     if not args.wait:
         if args.json:
             out_task = dict(task)
             if webhook_result is not None:
                 out_task["webhook"] = webhook_result
+            if opencli_result is not None:
+                out_task["opencli_doorbell"] = opencli_result
             print(json.dumps(out_task, ensure_ascii=False, indent=2))
         else:
             label = f"job_type={job_type}" if job_type else "freeform"
